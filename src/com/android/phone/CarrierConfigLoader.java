@@ -19,13 +19,11 @@ package com.android.phone;
 import static android.content.pm.PackageManager.FEATURE_TELEPHONY_SUBSCRIPTION;
 import static android.service.carrier.CarrierService.ICarrierServiceWrapper.KEY_CONFIG_BUNDLE;
 import static android.service.carrier.CarrierService.ICarrierServiceWrapper.RESULT_ERROR;
-import static android.telephony.TelephonyManager.ENABLE_FEATURE_MAPPING;
 
 import android.annotation.NonNull;
 import android.annotation.Nullable;
 import android.app.ActivityManager;
 import android.app.AppOpsManager;
-import android.app.compat.CompatChanges;
 import android.content.BroadcastReceiver;
 import android.content.ComponentName;
 import android.content.Context;
@@ -36,6 +34,7 @@ import android.content.SharedPreferences;
 import android.content.pm.ApplicationInfo;
 import android.content.pm.PackageInfo;
 import android.content.pm.PackageManager;
+import android.content.pm.UserInfo;
 import android.os.Binder;
 import android.os.Build;
 import android.os.Bundle;
@@ -51,16 +50,19 @@ import android.os.RemoteException;
 import android.os.ResultReceiver;
 import android.os.SystemProperties;
 import android.os.UserHandle;
+import android.os.UserManager;
 import android.preference.PreferenceManager;
 import android.service.carrier.CarrierIdentifier;
 import android.service.carrier.CarrierService;
 import android.service.carrier.ICarrierService;
+import android.telecom.TelecomManager;
 import android.telephony.AnomalyReporter;
 import android.telephony.CarrierConfigManager;
 import android.telephony.SubscriptionManager;
 import android.telephony.TelephonyFrameworkInitializer;
 import android.telephony.TelephonyManager;
 import android.telephony.TelephonyRegistryManager;
+import android.telephony.UiccAccessRule;
 import android.text.TextUtils;
 import android.util.ArraySet;
 import android.util.LocalLog;
@@ -73,6 +75,7 @@ import com.android.internal.telephony.Phone;
 import com.android.internal.telephony.PhoneConfigurationManager;
 import com.android.internal.telephony.PhoneFactory;
 import com.android.internal.telephony.TelephonyPermissions;
+import com.android.internal.telephony.TelephonyStatsLog;
 import com.android.internal.telephony.flags.FeatureFlags;
 import com.android.internal.telephony.subscription.SubscriptionManagerService;
 import com.android.internal.telephony.util.ArrayUtils;
@@ -234,6 +237,8 @@ public class CarrierConfigLoader extends ICarrierConfigLoader.Stub {
     // UUID to report anomaly when config changed reported with subId that map to invalid phone
     private static final String UUID_NOTIFY_CONFIG_CHANGED_WITH_INVALID_PHONE =
             "d81cef11-c2f1-4d76-955d-7f50e8590c48";
+
+    private static final int INVALID_UID = -1;
 
     // Handler to process various events.
     //
@@ -506,6 +511,7 @@ public class CarrierConfigLoader extends ICarrierConfigLoader.Stub {
                                     saveConfigToXml(getCarrierPackageForPhoneId(phoneId), "",
                                             phoneId, carrierId, config);
                                     if (config != null) {
+                                        logCarrierServiceCarrierConfigOverrides(phoneId, config);
                                         mConfigFromCarrierApp[phoneId] = config;
                                     } else {
                                         logl("Config from carrier app is null "
@@ -1369,8 +1375,10 @@ public class CarrierConfigLoader extends ICarrierConfigLoader.Stub {
     @NonNull
     public PersistableBundle getConfigForSubIdWithFeature(int subscriptionId,
             @NonNull String callingPackage, @Nullable String callingFeatureId) {
-        if (!TelephonyPermissions.checkCallingOrSelfReadPhoneState(mContext, subscriptionId,
-                callingPackage, callingFeatureId, "getCarrierConfig")) {
+        boolean hasUiAccess = mContext.checkCallingOrSelfPermission(
+                TelecomManager.PERMISSION_TELECOM_UI_ACCESS) == PackageManager.PERMISSION_GRANTED;
+        if (!hasUiAccess && !TelephonyPermissions.checkCallingOrSelfReadPhoneState(mContext,
+                subscriptionId, callingPackage, callingFeatureId, "getCarrierConfig")) {
             return new PersistableBundle();
         }
 
@@ -1544,23 +1552,30 @@ public class CarrierConfigLoader extends ICarrierConfigLoader.Stub {
     }
 
     private boolean isSystemApp() {
-        try {
-            int callingUid = getBinderCallingUid();
-            if (isSdkSandboxUidInternal(callingUid)) {
-                loge("isSystemApp: rejected call from SDK sandbox with uid=" + callingUid);
-                return false;
-            }
-            String callingPackage = mContext.getPackageManager().getNameForUid(
-                    callingUid);
-
-            ApplicationInfo appInfo = mContext.getPackageManager().getApplicationInfo(
-                    callingPackage, 0);
-            return (appInfo.flags & ApplicationInfo.FLAG_SYSTEM) != 0
-                    || (appInfo.flags & ApplicationInfo.FLAG_UPDATED_SYSTEM_APP) != 0;
-        } catch (Exception e) {
-            loge("isSystemApp: failed to get application info: " + e);
+        int callingUid = getBinderCallingUid();
+        if (isSdkSandboxUidInternal(callingUid)) {
+            loge("isSystemApp: rejected call from SDK sandbox with uid=" + callingUid);
             return false;
         }
+
+        String[] packages = mContext.getPackageManager().getPackagesForUid(callingUid);
+        if (packages != null) {
+            for (String pkg : packages) {
+                try {
+                    ApplicationInfo appInfo =
+                            mContext.getPackageManager().getApplicationInfo(pkg, 0);
+                    if (appInfo != null
+                            && ((appInfo.flags & ApplicationInfo.FLAG_SYSTEM) != 0
+                            || (appInfo.flags & ApplicationInfo.FLAG_UPDATED_SYSTEM_APP) != 0)) {
+                        return true;
+                    }
+                } catch (Exception e) {
+                    // Log the exception for this specific package and continue to the next one
+                    loge("isSystemApp: failed to get application info for " + pkg + ": " + e);
+                }
+            }
+        }
+        return false;
     }
 
     @VisibleForTesting
@@ -1966,6 +1981,82 @@ public class CarrierConfigLoader extends ICarrierConfigLoader.Stub {
         indentPW.decreaseIndent();
     }
 
+    private int getPackageUidForAnyUser(String packageName) {
+        // First try main user.
+        try {
+            return mPackageManager.getPackageUid(packageName, UserHandle.USER_SYSTEM);
+        } catch (PackageManager.NameNotFoundException e) {
+            // Not found
+        }
+
+        // If not found in main user, try other users.
+        UserManager userManager = mContext.getSystemService(UserManager.class);
+        if (userManager != null) {
+            for (UserInfo user : userManager.getUsers()) {
+                int userId = user.getUserHandle().getIdentifier();
+                try {
+                    return mPackageManager.getPackageUidAsUser(packageName, userId);
+                } catch (PackageManager.NameNotFoundException e) {
+                    // Didn't find package. Continue looking at other users
+                }
+            }
+        }
+
+        return INVALID_UID;
+    }
+
+    @VisibleForTesting
+    void logCarrierServiceCarrierConfigOverrides(int phoneId,
+            @NonNull PersistableBundle config) {
+        String carrierServicePackageName = getCarrierPackageForPhoneId(phoneId);
+        if (TextUtils.isEmpty(carrierServicePackageName)) {
+            Log.wtf(LOG_TAG, "logCarrierServiceCarrierConfigOverrides called with null or empty "
+                    + "carrierServicePackageName for phoneId=" + phoneId);
+            return;
+        }
+        int carrierServiceUid = getPackageUidForAnyUser(carrierServicePackageName);
+        if (carrierServiceUid == INVALID_UID) {
+            Log.wtf(LOG_TAG, "Unable to find carrier service package: "
+                    + carrierServicePackageName);
+            return;
+        }
+
+        String[] carrierCerts = config.getStringArray(
+                CarrierConfigManager.KEY_CARRIER_CERTIFICATE_STRING_ARRAY);
+        if (ArrayUtils.isEmpty(carrierCerts)) return;
+
+        UiccAccessRule[] accessRules =
+                UiccAccessRule.decodeRulesFromCarrierConfig(carrierCerts);
+        if (ArrayUtils.isEmpty(accessRules)) return;
+
+
+        int carrierId = getSpecificCarrierIdForPhoneId(phoneId);
+
+        Set<Integer> packageUidsSet = new ArraySet<>();
+        for (UiccAccessRule rule : accessRules) {
+            String packageName = rule.getPackageName();
+            if (packageName != null) {
+                int uid = getPackageUidForAnyUser(packageName);
+                if (uid != INVALID_UID) {
+                    packageUidsSet.add(uid);
+                }
+            }
+        }
+
+        int[] packageUids = packageUidsSet.stream().mapToInt(Integer::intValue).toArray();
+
+        writeCarrierServiceConfigOverridesReported(carrierId, carrierServiceUid, packageUids);
+    }
+
+    @VisibleForTesting
+    protected void writeCarrierServiceConfigOverridesReported(int carrierId, int carrierServiceUid,
+            int[] packageUids) {
+        TelephonyStatsLog.write(TelephonyStatsLog.CARRIER_SERVICE_CONFIG_OVERRIDES_REPORTED,
+                carrierId,
+                carrierServiceUid,
+                packageUids);
+    }
+
     @VisibleForTesting
     protected int getBinderCallingUid() {
         return Binder.getCallingUid();
@@ -2006,23 +2097,8 @@ public class CarrierConfigLoader extends ICarrierConfigLoader.Stub {
      */
     private void enforceTelephonyFeatureWithException(@Nullable String callingPackage,
             @NonNull String methodName) {
-        if (callingPackage == null || mPackageManager == null) {
-            return;
-        }
-
-        if (!CompatChanges.isChangeEnabled(ENABLE_FEATURE_MAPPING, callingPackage,
-                Binder.getCallingUserHandle())
-                || mVendorApiLevel < Build.VERSION_CODES.VANILLA_ICE_CREAM) {
-            // Skip to check associated telephony feature,
-            // if compatibility change is not enabled for the current process or
-            // the SDK version of vendor partition is less than Android V.
-            return;
-        }
-
-        if (!mPackageManager.hasSystemFeature(FEATURE_TELEPHONY_SUBSCRIPTION)) {
-            throw new UnsupportedOperationException(
-                    methodName + " is unsupported without " + FEATURE_TELEPHONY_SUBSCRIPTION);
-        }
+        TelephonyUtils.enforceTelephonyFeatureWithException(callingPackage, mPackageManager,
+                mVendorApiLevel, FEATURE_TELEPHONY_SUBSCRIPTION, methodName);
     }
 
     private class CarrierServiceConnection implements ServiceConnection {
