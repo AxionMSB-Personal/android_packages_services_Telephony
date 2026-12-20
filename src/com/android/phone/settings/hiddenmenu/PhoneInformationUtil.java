@@ -285,6 +285,7 @@ public class PhoneInformationUtil {
         StringBuilder gsmCells = new StringBuilder(),
                 lteCells = new StringBuilder(),
                 wcdmaCells = new StringBuilder(),
+                cdmaCells = new StringBuilder(),
                 nrCells = new StringBuilder();
 
         if (arrayCi != null) {
@@ -327,6 +328,14 @@ public class PhoneInformationUtil {
                                 "WCDMA\n%-3.3s %-3.3s %-3.3s %-5.5s %-5.5s %-6.6s %-3.3s %-4.4s\n",
                                 "SRV", "MCC", "MNC", "LAC", "CID", "UARFCN", "PSC", "RSCP");
                 value += wcdmaCells.toString();
+            }
+            if (cdmaCells.length() != 0) {
+                value +=
+                        String.format(
+                                "CDMA\n%-3.3s %-5.5s %-5.5s %-5.5s %-6.6s %-6.6s %-6.6s %-6.6s %-5.5s\n",
+                                "SRV", "SID", "NID", "BID", "CDMA-RSSI", "CDMA-ECIO",
+                                "EVDO-RSSI", "EVDO-ECIO", "EVDO-SNR");
+                value += cdmaCells.toString();
             }
             if (gsmCells.length() != 0) {
                 value +=
